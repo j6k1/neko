@@ -5,7 +5,7 @@ const PIECE_SCORE_MAP:[i32; 29] = [
     90 * 9 / 10,
     315 * 9 / 10,
     405 * 9 / 10,
-    405 * 9 / 10,
+    495 * 9 / 10,
     540 * 9 / 10,
     855 * 9 / 10,
     990 * 9 / 10,
@@ -19,7 +19,7 @@ const PIECE_SCORE_MAP:[i32; 29] = [
     -90 * 9 / 10,
     -315 * 9 / 10,
     -405 * 9 / 10,
-    -405 * 9 / 10,
+    -495 * 9 / 10,
     -540 * 9 / 10,
     -855 * 9 / 10,
     -990 * 9 / 10,
@@ -67,16 +67,10 @@ impl Evalutor {
                 for (m,c) in ms.iter() {
                     score += HAND_SCORE_MAP[m as usize] * c as i32;
                 }
-                for (m,c) in mg.iter() {
-                    score -= HAND_SCORE_MAP[m as usize] * c as i32;
-                }
             },
             &MochigomaCollections::Pair(ref ms, ref mg) => {
                 for (m,c) in mg.iter() {
                     score += HAND_SCORE_MAP[m as usize] * c as i32;
-                }
-                for (m,c) in ms.iter() {
-                    score -= HAND_SCORE_MAP[m as usize] * c as i32;
                 }
             },
             _ => ()
@@ -87,17 +81,9 @@ impl Evalutor {
                 score += state.get_part().sente_self_board.iter().map(|p| {
                     Rule::control_count(teban,state,p) as i32
                 }).fold(0,|acc,c| acc + c);
-
-                score -= state.get_part().gote_self_board.iter().map(|p| {
-                    Rule::control_count(teban,state,p) as i32
-                }).fold(0,|acc,c| acc + c);
             },
             Teban::Gote => {
                 score += state.get_part().gote_self_board.iter().map(|p| {
-                    Rule::control_count(teban,state,p) as i32
-                }).fold(0,|acc,c| acc + c);
-
-                score -= state.get_part().sente_self_board.iter().map(|p| {
                     Rule::control_count(teban,state,p) as i32
                 }).fold(0,|acc,c| acc + c);
             }
