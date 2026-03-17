@@ -5,6 +5,8 @@ use std::sync::{Arc, atomic, mpsc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
+use nncombinator::arr::Arr;
+use nncombinator::layer::{ForwardAll, PreTrain};
 use rand::Rng;
 use rand::rngs::ThreadRng;
 use rayon::ThreadPool;
@@ -21,7 +23,9 @@ use usiagent::rule::{CaptureOrPawnPromotions, Evasions, LegalMove, QuietsWithout
 use usiagent::shogi::{MochigomaCollections, MochigomaKind, ObtainKind, Teban};
 use crate::error::ApplicationError;
 use crate::evalutor::Evalutor;
+use crate::features::HalfKP;
 use crate::transposition_table::{TT, TTPartialEntry, ZobristHash};
+use crate::nn::FEATURES_NUM;
 
 pub const TURN_LIMIT:u32 = 10000;
 pub const BASE_DEPTH:u32 = 14;
@@ -177,22 +181,33 @@ pub struct GameState<'a> {
     pub base_depth:u32,
     pub max_depth:u32
 }
-pub struct Root<L,S> where L: Logger + Send + 'static, S: InfoSender {
+pub struct Root<L,S,M>
+    where L: Logger + Send + 'static,
+          S: InfoSender,
+          M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     l:PhantomData<L>,
     s:PhantomData<S>,
+    m:PhantomData<M>,
     receiver:Receiver<Result<RootEvaluationResult, ApplicationError>>,
     sender:Sender<Result<RootEvaluationResult, ApplicationError>>,
     thread_pool:ThreadPool
 }
 const TIMELIMIT_MARGIN:u64 = 50;
 
-pub trait Search<L,S>: Sized where L: Logger + Send + 'static, S: InfoSender {
+pub trait Search<L,S,M>: Sized
+    where L: Logger + Send + 'static,
+          S: InfoSender,
+          M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     fn search<'a,'b>(&self,env:&mut Environment<L,S>, gs:&mut GameState<'a>,
                      event_dispatcher:&mut UserEventDispatcher<'b,Self,ApplicationError,L>,
-                     evalutor: &Arc<Evalutor>) -> Result<EvaluationResult,ApplicationError>;
+                     evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult,ApplicationError>;
     fn qsearch(&self,teban:Teban,state:&State,mc:&MochigomaCollections,
-               mut alpha:Score,beta:Score,depth:usize,evalutor: &Arc<Evalutor>,rng:&mut ThreadRng) -> Result<Score,ApplicationError> {
-        let mut score = Score::Value(evalutor.evalute(teban,state,mc));
+               mut alpha:Score,beta:Score,depth:usize,evalutor: &Arc<Evalutor<M>>,rng:&mut ThreadRng) -> Result<Score,ApplicationError> {
+        let mut score = Score::Value(evalutor.evalute(teban,state,mc)?);
 
         if score >= beta {
             return Ok(score);
@@ -324,13 +339,19 @@ pub trait Search<L,S>: Sized where L: Logger + Send + 'static, S: InfoSender {
         }
     }
 }
-impl<L,S> Root<L,S> where L: Logger + Send + 'static, S: InfoSender {
-    pub fn new(thread_pool:ThreadPool) -> Root<L,S> {
+impl<L,S,M> Root<L,S,M>
+    where L: Logger + Send + 'static,
+          S: InfoSender,
+          M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
+    pub fn new(thread_pool:ThreadPool) -> Root<L,S,M> {
         let(s,r) = mpsc::channel();
 
         Root {
             l:PhantomData::<L>,
             s:PhantomData::<S>,
+            m:PhantomData::<M>,
             receiver:r,
             sender:s,
             thread_pool:thread_pool
@@ -376,7 +397,7 @@ impl<L,S> Root<L,S> where L: Logger + Send + 'static, S: InfoSender {
     }
 
     fn start_thread<'a,'b>(&self,env:&mut Environment<L,S>, gs:&mut GameState<'a>,
-                           evalutor: &Arc<Evalutor>) {
+                           evalutor: &Arc<Evalutor<M>>) {
         let sender = self.sender.clone();
         let teban = gs.teban;
         let state = Arc::clone(&gs.state);
@@ -391,7 +412,7 @@ impl<L,S> Root<L,S> where L: Logger + Send + 'static, S: InfoSender {
         let best_score = gs.best_score;
 
         self.thread_pool.spawn(move || {
-            let mut event_dispatcher = Self::create_event_dispatcher::<Recursive<L, S>>(&env.on_error_handler, &env.stop, &env.quited);
+            let mut event_dispatcher = Self::create_event_dispatcher::<Recursive<L,S,M>>(&env.on_error_handler, &env.stop, &env.quited);
 
             let mut rng = rand::thread_rng();
 
@@ -450,10 +471,15 @@ impl<L,S> Root<L,S> where L: Logger + Send + 'static, S: InfoSender {
         }
     }
 }
-impl<L,S> Search<L,S> for Root<L,S> where L: Logger + Send + 'static, S: InfoSender {
+impl<L,S,M> Search<L,S,M> for Root<L,S,M>
+    where L: Logger + Send + 'static,
+          S: InfoSender,
+          M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     fn search<'a,'b>(&self,env:&mut Environment<L,S>, gs:&mut GameState<'a>,
-                     _:&mut UserEventDispatcher<'b,Root<L,S>,ApplicationError,L>,
-                     evalutor: &Arc<Evalutor>) -> Result<EvaluationResult,ApplicationError> {
+                     _:&mut UserEventDispatcher<'b,Root<L,S,M>,ApplicationError,L>,
+                     evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult,ApplicationError> {
         let base_depth = gs.depth.min(env.base_depth);
         let mut depth = 1;
         let mut thread_index = 0;
@@ -526,15 +552,27 @@ impl<L,S> Search<L,S> for Root<L,S> where L: Logger + Send + 'static, S: InfoSen
         }
     }
 }
-pub struct Recursive<L,S> where L: Logger + Send + 'static, S: InfoSender {
+pub struct Recursive<L,S,M>
+    where L: Logger + Send + 'static,
+          S: InfoSender,
+          M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     l:PhantomData<L>,
     s:PhantomData<S>,
+    m:PhantomData<M>,
 }
-impl<L,S> Recursive<L,S> where L: Logger + Send + 'static, S: InfoSender {
-    pub fn new() -> Recursive<L,S> {
+impl<L,S,M> Recursive<L,S,M>
+    where L: Logger + Send + 'static,
+          S: InfoSender,
+          M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
+    pub fn new() -> Recursive<L,S,M> {
         Recursive {
             l:PhantomData::<L>,
             s:PhantomData::<S>,
+            m:PhantomData::<M>
         }
     }
 
@@ -549,8 +587,8 @@ impl<L,S> Recursive<L,S> where L: Logger + Send + 'static, S: InfoSender {
 
     pub fn search_child_node<'a, 'b>(&self, env: &mut Environment<L, S>, gs: &mut GameState<'a>,
                                      m:LegalMove,alpha:Score,
-                                     event_dispatcher: &mut UserEventDispatcher<'b, Recursive<L, S>, ApplicationError, L>,
-                                     evalutor: &Arc<Evalutor>) -> Result<EvaluationResult, ApplicationError> {
+                                     event_dispatcher: &mut UserEventDispatcher<'b, Recursive<L,S,M>, ApplicationError, L>,
+                                     evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult, ApplicationError> {
         let o = match m {
             LegalMove::To(m) => m.obtained().and_then(|o| MochigomaKind::try_from(o).ok()),
             _ => None
@@ -595,10 +633,15 @@ impl<L,S> Recursive<L,S> where L: Logger + Send + 'static, S: InfoSender {
         }
     }
 }
-impl<L,S> Search<L,S> for Recursive<L,S> where L: Logger + Send + 'static, S: InfoSender {
+impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
+    where L: Logger + Send + 'static,
+          S: InfoSender,
+          M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     fn search<'a, 'b>(&self, env: &mut Environment<L, S>, gs: &mut GameState<'a>,
-                      event_dispatcher: &mut UserEventDispatcher<'b, Recursive<L, S>, ApplicationError, L>,
-                      evalutor: &Arc<Evalutor>) -> Result<EvaluationResult, ApplicationError> {
+                      event_dispatcher: &mut UserEventDispatcher<'b, Recursive<L,S,M>, ApplicationError, L>,
+                      evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult, ApplicationError> {
         env.nodes.fetch_add(1,Ordering::Release);
 
         if self.timelimit_reached(env) || env.abort.load(Ordering::Acquire) || env.stop.load(Ordering::Acquire) {

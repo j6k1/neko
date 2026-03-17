@@ -3,6 +3,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use nncombinator::arr::Arr;
+use nncombinator::layer::{ForwardAll, PreTrain};
 use rayon::ThreadPoolBuilder;
 use usiagent::command::{BestMove, CheckMate, UsiInfoSubCommand, UsiOptType};
 use usiagent::error::{PlayerError, UsiProtocolError};
@@ -16,8 +18,10 @@ use usiagent::rule::{AppliedMove, Kyokumen, State};
 use usiagent::shogi::{Banmen, Mochigoma, MochigomaCollections, Move, Teban};
 use crate::error::ApplicationError;
 use crate::evalutor::Evalutor;
+use crate::features::HalfKP;
 use crate::search::{BASE_DEPTH, Environment, EvaluationResult, FACTOR_FOR_NUMBER_OF_NODES_PER_THREAD, GameState, MAX_DEPTH, MAX_THREADS, NODES_PER_LEAF_NODE, Root, Score, Search, TURN_LIMIT};
 use crate::transposition_table::{TT, ZobristHash};
+use crate::nn::FEATURES_NUM;
 
 pub trait FromOption {
     fn from_option(option:SysEventOption) -> Option<Self> where Self: Sized;
@@ -70,8 +74,12 @@ impl FromOption for bool {
         }
     }
 }
-pub struct Neko {
-    evalutor: Arc<Evalutor>,
+pub struct Neko<M>
+    where M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
+    evalutor_creator: Box<dyn Fn(String) -> Result<Evalutor<M>,ApplicationError> + Send + 'static>,
+    evalutor: Option<Arc<Evalutor<M>>>,
     kyokumen:Option<Kyokumen>,
     zh:Option<ZobristHash<u64>>,
     hasher:Arc<KyokumenHash<u64>>,
@@ -83,15 +91,22 @@ pub struct Neko {
     nodes_per_leaf_node:u16,
     turn_limit:Option<u32>,
 }
-impl fmt::Debug for Neko {
+impl<M> fmt::Debug for Neko<M>
+    where M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "Neko")
     }
 }
-impl Neko {
-    pub fn new() -> Neko {
+impl<M> Neko<M>
+    where M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
+    pub fn new<C: Fn(String) -> Result<Evalutor<M>,ApplicationError> + Send + Sync + 'static>(evalutor_creator:C) -> Neko<M> {
         Neko {
-            evalutor:Arc::new(Evalutor::new()),
+            evalutor_creator:Box::new(evalutor_creator),
+            evalutor:None,
             kyokumen:None,
             zh:None,
             hasher:Arc::new(KyokumenHash::new()),
@@ -105,7 +120,10 @@ impl Neko {
         }
     }
 }
-impl USIPlayer<ApplicationError> for Neko {
+impl<M> USIPlayer<ApplicationError> for Neko<M>
+    where M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     const ID: &'static str = "neko";
     const AUTHOR: &'static str = "j6k1";
 
@@ -140,6 +158,12 @@ impl USIPlayer<ApplicationError> for Neko {
     fn take_ready<W,L>(&mut self, _:OnKeepAlive<W,L>)
                        -> Result<(),ApplicationError> where W: USIOutputWriter + Send + 'static,
                                                             L: Logger + Send + 'static {
+        match self.evalutor {
+            Some(_) => (),
+            None => {
+                self.evalutor = Some(Arc::new((self.evalutor_creator)(String::from("nn.bin"))?))
+            }
+        }
         Ok(())
     }
 
@@ -255,80 +279,85 @@ impl USIPlayer<ApplicationError> for Neko {
 
         let base_depth = env.base_depth;
 
-        let mut event_dispatcher = Root::<L,S>::create_event_dispatcher(&on_error_handler,&env.stop,&env.quited);
+        let mut event_dispatcher = Root::<L,S,M>::create_event_dispatcher(&on_error_handler,&env.stop,&env.quited);
 
-        let _pinfo_sender = {
-            let nodes = env.nodes.clone();
-            let think_start_time = think_start_time.clone();
-            let on_error_handler = env.on_error_handler.clone();
+        match self.evalutor {
+            Some(ref evalutor) => {
+                let _pinfo_sender = {
+                    let nodes = env.nodes.clone();
+                    let think_start_time = think_start_time.clone();
+                    let on_error_handler = env.on_error_handler.clone();
 
-            periodically_info.start(1000,move || {
-                let mut commands = vec![];
-                commands.push(UsiInfoSubCommand::Nodes(nodes.load(Ordering::Acquire)));
+                    periodically_info.start(1000,move || {
+                        let mut commands = vec![];
+                        commands.push(UsiInfoSubCommand::Nodes(nodes.load(Ordering::Acquire)));
 
-                let sec = (Instant::now() - think_start_time).as_secs();
+                        let sec = (Instant::now() - think_start_time).as_secs();
 
-                if sec > 0 {
-                    commands.push(UsiInfoSubCommand::Nps(nodes.load(Ordering::Acquire) / sec));
-                }
+                        if sec > 0 {
+                            commands.push(UsiInfoSubCommand::Nps(nodes.load(Ordering::Acquire) / sec));
+                        }
 
-                commands
-            }, &on_error_handler)
-        };
+                        commands
+                    }, &on_error_handler)
+                };
 
-        let zh = match self.zh.as_ref() {
-            Some(zh) => zh.clone(),
-            None => {
-                return Err(ApplicationError::InvalidStateError(format!("ZobristHash is not initialized!")))
+                let zh = match self.zh.as_ref() {
+                    Some(zh) => zh.clone(),
+                    None => {
+                        return Err(ApplicationError::InvalidStateError(format!("ZobristHash is not initialized!")))
+                    }
+                };
+
+                let mut rng = rand::thread_rng();
+
+                let mut gs = GameState {
+                    teban: teban,
+                    state: &Arc::new(state.clone()),
+                    rng:&mut rng,
+                    alpha: Score::NEGINFINITE,
+                    beta: Score::INFINITE,
+                    best_score: Score::NEGINFINITE,
+                    m:None,
+                    mc: &Arc::new(mc.clone()),
+                    zh:zh,
+                    depth:base_depth,
+                    current_depth:0,
+                    base_depth:base_depth,
+                    max_depth:env.max_depth
+                };
+
+                let strategy  = Root::new(ThreadPoolBuilder::new()
+                                                                    .num_threads(self.max_threads as usize)
+                                                                    .stack_size(1024 * 1024 * 200).build()?);
+
+                let result = strategy.search(&mut env,&mut gs, &mut event_dispatcher, &evalutor);
+
+                let bestmove = match result {
+                    Err(ref e) => {
+                        let _ = env.on_error_handler.lock().map(|h| h.call(e));
+                        BestMove::Resign
+                    },
+                    Ok(EvaluationResult::Timeout) => {
+                        BestMove::Resign
+                    },
+                    Ok(EvaluationResult::Immediate(Score::NEGINFINITE,_,_)) => {
+                        BestMove::Resign
+                    },
+                    Ok(EvaluationResult::Immediate(_,mvs,_)) if mvs.len() == 0 => {
+                        BestMove::Resign
+                    },
+                    Ok(EvaluationResult::Immediate(_,mvs,_)) => {
+                        BestMove::Move(mvs[0].to_move(),None)
+                    }
+                };
+
+                Ok(bestmove)
+            },
+            None =>  {
+                Err(ApplicationError::InvalidStateError(format!("evalutor is not initialized!")))
             }
-        };
-
-        let mut rng = rand::thread_rng();
-
-        let mut gs = GameState {
-            teban: teban,
-            state: &Arc::new(state.clone()),
-            rng:&mut rng,
-            alpha: Score::NEGINFINITE,
-            beta: Score::INFINITE,
-            best_score: Score::NEGINFINITE,
-            m:None,
-            mc: &Arc::new(mc.clone()),
-            zh:zh,
-            depth:base_depth,
-            current_depth:0,
-            base_depth:base_depth,
-            max_depth:env.max_depth
-        };
-
-        let strategy  = Root::new(ThreadPoolBuilder::new()
-                                                            .num_threads(self.max_threads as usize)
-                                                            .stack_size(1024 * 1024 * 200).build()?);
-
-        let evalutor = Arc::clone(&self.evalutor);
-
-        let result = strategy.search(&mut env,&mut gs, &mut event_dispatcher, &evalutor);
-
-        let bestmove = match result {
-            Err(ref e) => {
-                let _ = env.on_error_handler.lock().map(|h| h.call(e));
-                BestMove::Resign
-            },
-            Ok(EvaluationResult::Timeout) => {
-                BestMove::Resign
-            },
-            Ok(EvaluationResult::Immediate(Score::NEGINFINITE,_,_)) => {
-                BestMove::Resign
-            },
-            Ok(EvaluationResult::Immediate(_,mvs,_)) if mvs.len() == 0 => {
-                BestMove::Resign
-            },
-            Ok(EvaluationResult::Immediate(_,mvs,_)) => {
-                BestMove::Move(mvs[0].to_move(),None)
-            }
-        };
-
-        Ok(bestmove)
+        }
     }
 
     fn think_ponder<L,S,P>(&mut self,_:&UsiGoTimeLimit,_:Arc<Mutex<UserEventQueue>>,

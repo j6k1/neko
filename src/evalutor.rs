@@ -1,94 +1,27 @@
-use usiagent::rule::{Rule, State};
+use nncombinator::arr::Arr;
+use nncombinator::layer::{ForwardAll, PreTrain};
+use usiagent::rule::State;
 use usiagent::shogi::{MochigomaCollections, Teban};
+use crate::error::ApplicationError;
+use crate::features::HalfKP;
+use crate::nn::InputCreator;
+use crate::nn::FEATURES_NUM;
 
-const PIECE_SCORE_MAP:[i32; 29] = [
-    90 * 9 / 10,
-    315 * 9 / 10,
-    405 * 9 / 10,
-    495 * 9 / 10,
-    540 * 9 / 10,
-    855 * 9 / 10,
-    990 * 9 / 10,
-    15000 * 9 / 10,
-    540 * 9 / 10,
-    540 * 9 / 10,
-    540 * 9 / 10,
-    540 * 9 / 10,
-    945 * 9 / 10,
-    1395 * 9 / 10,
-    -90 * 9 / 10,
-    -315 * 9 / 10,
-    -405 * 9 / 10,
-    -495 * 9 / 10,
-    -540 * 9 / 10,
-    -855 * 9 / 10,
-    -990 * 9 / 10,
-    -15000 * 9 / 10,
-    -540 * 9 / 10,
-    -540 * 9 / 10,
-    -540 * 9 / 10,
-    -540 * 9 / 10,
-    -945 * 9 / 10,
-    -1395 * 9 / 10,
-    0
-];
-
-const HAND_SCORE_MAP: [i32; 7] = [
-    90,315,405,405,540,855,990
-];
-pub struct Evalutor {
-
+pub struct Evalutor<M>
+    where M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
+    pub(crate) nn:M
 }
+impl<M> Evalutor<M>
+    where M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
+             PreTrain<f32> + Send + Sync + 'static,
+          <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
+    pub fn evalute(&self, t:Teban, state:&State, mc:&MochigomaCollections) -> Result<i32,ApplicationError> {
+        let input = HalfKP::new(InputCreator::make_input(t,state,mc),InputCreator::make_input(t.opposite(),state,mc));
 
-impl Evalutor {
-    pub fn new() -> Evalutor {
-        Evalutor {}
-    }
+        let r = self.nn.forward_all(input)?;
 
-    pub fn evalute(&self,teban:Teban,state:&State,mc:&MochigomaCollections) -> i32 {
-        let banmen = state.get_banmen();
-
-        let mut score = 0;
-
-        for y in 0..9 {
-            for x in 0..9 {
-                let (x,y,s) = if teban == Teban::Sente {
-                    (x,y,1)
-                } else {
-                    (8-x,8-y,-1)
-                };
-
-                score += s * PIECE_SCORE_MAP[banmen.0[y][x] as usize];
-            }
-        }
-
-        match mc {
-            &MochigomaCollections::Pair(ref ms,ref mg) if teban == Teban::Sente => {
-                for (m,c) in ms.iter() {
-                    score += HAND_SCORE_MAP[m as usize] * c as i32;
-                }
-            },
-            &MochigomaCollections::Pair(ref ms, ref mg) => {
-                for (m,c) in mg.iter() {
-                    score += HAND_SCORE_MAP[m as usize] * c as i32;
-                }
-            },
-            _ => ()
-        }
-
-        match teban {
-            Teban::Sente => {
-                score += state.get_part().sente_self_board.iter().map(|p| {
-                    Rule::control_count(teban,state,p) as i32
-                }).fold(0,|acc,c| acc + c);
-            },
-            Teban::Gote => {
-                score += state.get_part().gote_self_board.iter().map(|p| {
-                    Rule::control_count(teban,state,p) as i32
-                }).fold(0,|acc,c| acc + c);
-            }
-        }
-
-        score
+        Ok(((r[0] - 0.5) * 1200.) as i32)
     }
 }
