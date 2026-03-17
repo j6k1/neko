@@ -327,9 +327,10 @@ impl<M> USIPlayer<ApplicationError> for Neko<M>
                     max_depth:env.max_depth
                 };
 
-                let strategy  = Root::new(ThreadPoolBuilder::new()
-                                                                    .num_threads(self.max_threads as usize)
-                                                                    .stack_size(1024 * 1024 * 200).build()?);
+                env.abort.store(false,Ordering::Release);
+                env.quited.store(false,Ordering::Release);
+
+                let strategy  = Root::new();
 
                 let result = strategy.search(&mut env,&mut gs, &mut event_dispatcher, &evalutor);
 

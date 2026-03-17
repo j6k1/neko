@@ -189,10 +189,7 @@ pub struct Root<L,S,M>
           <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
     l:PhantomData<L>,
     s:PhantomData<S>,
-    m:PhantomData<M>,
-    receiver:Receiver<Result<RootEvaluationResult, ApplicationError>>,
-    sender:Sender<Result<RootEvaluationResult, ApplicationError>>,
-    thread_pool:ThreadPool
+    m:PhantomData<M>
 }
 const TIMELIMIT_MARGIN:u64 = 50;
 
@@ -205,64 +202,6 @@ pub trait Search<L,S,M>: Sized
     fn search<'a,'b>(&self,env:&mut Environment<L,S>, gs:&mut GameState<'a>,
                      event_dispatcher:&mut UserEventDispatcher<'b,Self,ApplicationError,L>,
                      evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult,ApplicationError>;
-    fn qsearch(&self,teban:Teban,state:&State,mc:&MochigomaCollections,
-               mut alpha:Score,beta:Score,depth:usize,evalutor: &Arc<Evalutor<M>>,rng:&mut ThreadRng) -> Result<Score,ApplicationError> {
-        let mut score = Score::Value(evalutor.evalute(teban,state,mc)?);
-
-        if score >= beta {
-            return Ok(score);
-        }
-
-        if score > alpha {
-            alpha = score;
-        }
-
-        let mut picker = RandomPicker::new(Prng::new(rng.gen()));
-
-        if Rule::in_check(teban,state) {
-            Rule::generate_moves::<Evasions>(teban,state,mc,&mut picker)?;
-        } else {
-            Rule::generate_moves_by_banmen::<CaptureOrPawnPromotions>(teban,state,&mut picker)?;
-        }
-
-        if picker.len() == 0 {
-            return Ok(score);
-        }
-
-        let mut bestscore = Score::NEGINFINITE;
-
-        for m in picker {
-            if let Some(ObtainKind::Ou) = match m {
-                LegalMove::To(m) => m.obtained(),
-                _ => None
-            } {
-                if depth == 0 {
-                    return Ok(Score::INFINITE);
-                } else {
-                    return Ok(beta);
-                }
-            }
-
-            let (next,nmc,_) = Rule::apply_move_none_check(state,teban,mc,m.to_applied_move());
-
-            score = -self.qsearch(teban.opposite(),&next,&nmc,-beta,-alpha,depth+1,evalutor,rng)?;
-
-            if score >= beta {
-                return Ok(score);
-            }
-
-            if score > bestscore {
-                bestscore = score;
-            }
-
-            if score > alpha {
-                alpha = score;
-            }
-        }
-
-        Ok(bestscore)
-    }
-
     fn timelimit_reached(&self,env:&mut Environment<L,S>) -> bool {
         env.turn_limit.map(|l| l - Instant::now() <= Duration::from_millis(TIMELIMIT_MARGIN)).unwrap_or(false)
     }
@@ -298,46 +237,6 @@ pub trait Search<L,S,M>: Sized
 
         Ok(env.info_sender.send(commands)?)
     }
-
-    fn update_tt<'a>(&self, env: &mut Environment<L, S>,
-                     zh: &'a ZobristHash<u64>,
-                     depth: u32,
-                     score: Score,
-                     beta: Score,
-                     alpha:Score) {
-        let mut tte = env.transposition_table.entry(&zh);
-        let tte = tte.or_default();
-
-        if tte.depth == -1 || score == Score::INFINITE ||
-            (tte.beta >= beta && tte.alpha <= alpha && tte.depth < depth as i8 - 1) ||
-            (tte.depth == depth as i8 - 1 && tte.score < score) {
-            tte.depth = depth as i8 - 1;
-            tte.score = score;
-            tte.beta = beta;
-            tte.alpha = alpha;
-        }
-    }
-
-    fn update_best_move<'a>(&self, env: &mut Environment<L, S>,
-                            zh: &'a ZobristHash<u64>,
-                            depth: u32,
-                            score:Score,
-                            beta:Score,
-                            alpha:Score,
-                            m: Option<LegalMove>) {
-        let mut tte = env.transposition_table.entry(zh);
-        let tte = tte.or_default();
-
-        if tte.depth == -1 || score == Score::INFINITE ||
-            (tte.beta >= beta && tte.alpha <= alpha && tte.depth < depth as i8) ||
-            (tte.depth == depth as i8 && tte.score < score) {
-            tte.depth = depth as i8;
-            tte.score = score;
-            tte.beta = beta;
-            tte.alpha = alpha;
-            tte.best_move = m;
-        }
-    }
 }
 impl<L,S,M> Root<L,S,M>
     where L: Logger + Send + 'static,
@@ -345,16 +244,11 @@ impl<L,S,M> Root<L,S,M>
           M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
              PreTrain<f32> + Send + Sync + 'static,
           <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
-    pub fn new(thread_pool:ThreadPool) -> Root<L,S,M> {
-        let(s,r) = mpsc::channel();
-
+    pub fn new() -> Root<L,S,M> {
         Root {
             l:PhantomData::<L>,
             s:PhantomData::<S>,
-            m:PhantomData::<M>,
-            receiver:r,
-            sender:s,
-            thread_pool:thread_pool
+            m:PhantomData::<M>
         }
     }
 
@@ -395,81 +289,6 @@ impl<L,S,M> Root<L,S,M>
 
         event_dispatcher
     }
-
-    fn start_thread<'a,'b>(&self,env:&mut Environment<L,S>, gs:&mut GameState<'a>,
-                           evalutor: &Arc<Evalutor<M>>) {
-        let sender = self.sender.clone();
-        let teban = gs.teban;
-        let state = Arc::clone(&gs.state);
-        let mut env = env.clone();
-        let evalutor = Arc::clone(&evalutor);
-        let mc = Arc::clone(&gs.mc);
-        let zh = gs.zh.clone();
-        let depth = gs.depth;
-        let current_depth = 0;
-        let base_depth = gs.base_depth;
-        let max_depth = gs.max_depth;
-        let best_score = gs.best_score;
-
-        self.thread_pool.spawn(move || {
-            let mut event_dispatcher = Self::create_event_dispatcher::<Recursive<L,S,M>>(&env.on_error_handler, &env.stop, &env.quited);
-
-            let mut rng = rand::thread_rng();
-
-            let mut gs = GameState {
-                teban: teban,
-                state: &state,
-                alpha: Score::NEGINFINITE,
-                beta: Score::INFINITE,
-                best_score: best_score,
-                m: None,
-                mc: &mc,
-                zh: zh,
-                depth: depth,
-                current_depth: current_depth,
-                base_depth: base_depth,
-                max_depth: max_depth,
-                rng:&mut rng
-            };
-
-            let strategy = Recursive::new();
-
-            let r = strategy.search(&mut env, &mut gs, &mut event_dispatcher, &evalutor);
-
-            match r {
-                Ok(EvaluationResult::Immediate(score,mvs,zh)) => {
-                    let _ = sender.send(Ok(RootEvaluationResult::Immediate(score,mvs,zh,depth)));
-                },
-                Ok(EvaluationResult::Timeout) => {
-                    let _ = sender.send(Ok(RootEvaluationResult::Timeout));
-                },
-                Err(e) => {
-                    let _ = sender.send(Err(e));
-                }
-            }
-        });
-    }
-
-    fn termination(&self,env:&mut Environment<L,S>,mut busy_threads:u32) -> Result<(),ApplicationError> {
-        env.abort.store(true,Ordering::Release);
-
-        let mut last_error = None;
-
-        while busy_threads > 0 {
-            if let Err(e) = self.receiver.recv().map_err(|e| ApplicationError::from(e))? {
-                last_error = Some(e);
-            }
-
-            busy_threads -= 1;
-        }
-
-        env.info_sender.flush()?;
-
-        match last_error {
-            Some(e) => Err(e),
-            None => Ok(())
-        }
-    }
 }
 impl<L,S,M> Search<L,S,M> for Root<L,S,M>
     where L: Logger + Send + 'static,
@@ -480,76 +299,13 @@ impl<L,S,M> Search<L,S,M> for Root<L,S,M>
     fn search<'a,'b>(&self,env:&mut Environment<L,S>, gs:&mut GameState<'a>,
                      _:&mut UserEventDispatcher<'b,Root<L,S,M>,ApplicationError,L>,
                      evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult,ApplicationError> {
-        let base_depth = gs.depth.min(env.base_depth);
-        let mut depth = 1;
-        let mut thread_index = 0;
-        let nodes_per_leaf_node = env.nodes_per_leaf_node as u128;
-        let nodes_per_thread:u128 = nodes_per_leaf_node.pow(env.factor_nodes_per_thread as u32) as u128;
-        let mut search_space:u128 = nodes_per_leaf_node as u128 * 4;
-        let mut busy_threads = 0;
-        let mut last_depth = depth;
-        let mut result = None;
+        let search = Recursive::new();
 
-        env.abort.store(false,Ordering::Release);
+        let mut event_dispatcher = Self::create_event_dispatcher::<Recursive<L,S,M>>(
+            &env.on_error_handler, &env.stop, &env.quited
+        );
 
-        loop {
-            if busy_threads == env.max_threads {
-                match self.receiver.recv().map_err(|e| ApplicationError::from(e))? {
-                    Ok(RootEvaluationResult::Immediate(s, mvs, zh,depth)) if base_depth <= depth => {
-                        busy_threads -= 1;
-
-                        self.termination(env,busy_threads)?;
-
-                        return Ok(EvaluationResult::Immediate(s, mvs, zh));
-                    },
-                    Ok(RootEvaluationResult::Immediate(s, mvs, zh,depth)) => {
-                        busy_threads -= 1;
-
-                        if let Err(e) = env.info_sender.flush() {
-                            let _ = env.on_error_handler.lock().map(|h| h.call(&e));
-                        }
-
-                        if depth >= last_depth {
-                            last_depth = depth;
-
-                            if s > gs.best_score {
-                                gs.best_score = s;
-                            }
-
-                            result = Some(EvaluationResult::Immediate(s, mvs, zh));
-                        }
-                    },
-                    Ok(RootEvaluationResult::Timeout) => {
-                        busy_threads -= 1;
-
-                        self.termination(env,busy_threads)?;
-
-                        return Ok(result.unwrap_or(EvaluationResult::Timeout));
-                    },
-                    Err(e) => {
-                        busy_threads -= 1;
-
-                        self.termination(env,busy_threads)?;
-
-                        return Err(e);
-                    }
-                }
-            } else {
-                if depth < base_depth && thread_index * nodes_per_thread >= search_space {
-                    depth += 1;
-                    search_space = search_space * nodes_per_leaf_node;
-                }
-
-                gs.depth = depth;
-                gs.base_depth = depth;
-                gs.max_depth = env.max_depth - (base_depth - depth);
-
-                self.start_thread(env,gs,evalutor);
-
-                busy_threads += 1;
-                thread_index += 1;
-            }
-        }
+        search.search(env,gs,&mut event_dispatcher, evalutor)
     }
 }
 pub struct Recursive<L,S,M>
@@ -577,12 +333,7 @@ impl<L,S,M> Recursive<L,S,M>
     }
 
     pub fn is_obtained_ou(&self,m:LegalMove) -> Result<bool,ApplicationError> {
-        let obtained = match m {
-            LegalMove::To(m) => m.obtained(),
-            _ => None
-        };
-
-        Ok(Some(ObtainKind::Ou) == obtained)
+        Ok(Some(ObtainKind::Ou) == m.obtained())
     }
 
     pub fn search_child_node<'a, 'b>(&self, env: &mut Environment<L, S>, gs: &mut GameState<'a>,
@@ -594,11 +345,7 @@ impl<L,S,M> Recursive<L,S,M>
             _ => None
         };
 
-        let mut depth = gs.depth;
-
-        if o.is_some() {
-            depth += 1;
-        }
+        let depth = gs.depth;
 
         let zh = gs.zh.updated(&env.hasher, gs.teban, gs.state.get_banmen(), gs.mc, m.to_applied_move(), &o);
 
@@ -644,46 +391,10 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
                       evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult, ApplicationError> {
         env.nodes.fetch_add(1,Ordering::Release);
 
-        if self.timelimit_reached(env) || env.abort.load(Ordering::Acquire) || env.stop.load(Ordering::Acquire) {
+        if env.abort.load(Ordering::Acquire) ||
+            env.stop.load(Ordering::Acquire) ||
+            self.timelimit_reached(env) {
             return Ok(EvaluationResult::Timeout);
-        }
-
-        if let Some(prev_move) = gs.m.clone() {
-            let r = env.transposition_table.get(&gs.zh).map(|tte| tte.deref().clone());
-
-            if let Some(TTPartialEntry {
-                            depth: d,
-                            score: s,
-                            beta,
-                            alpha,
-                            best_move: _
-                        }) = r {
-
-                match s {
-                    Score::INFINITE => {
-                        let mut mvs = VecDeque::new();
-
-                        mvs.push_front(prev_move);
-
-                        return Ok(EvaluationResult::Immediate(Score::INFINITE,mvs,gs.zh.clone()));
-                    },
-                    Score::NEGINFINITE => {
-                        let mut mvs = VecDeque::new();
-
-                        mvs.push_front(prev_move);
-
-                        return Ok(EvaluationResult::Immediate(Score::NEGINFINITE,mvs,gs.zh.clone()));
-                    },
-                    Score::Value(s) if d as u32 >= gs.depth && beta >= gs.beta && alpha <= gs.alpha => {
-                        let mut mvs = VecDeque::new();
-
-                        mvs.push_front(prev_move);
-
-                        return Ok(EvaluationResult::Immediate(Score::Value(s),mvs,gs.zh.clone()));
-                    },
-                    _ => ()
-                }
-            }
         }
 
         let prev_move = gs.m.clone();
@@ -698,8 +409,8 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
             }
         }
 
-        if gs.depth == 0 || gs.current_depth >= gs.max_depth {
-            let s = self.qsearch(gs.teban,&gs.state,&gs.mc,gs.alpha,gs.beta,0,evalutor,gs.rng)?;
+        if gs.depth == 0 {
+            let s = Score::Value(evalutor.evalute(gs.teban,gs.state,gs.mc)?);
 
             let mut mvs = VecDeque::new();
 
@@ -708,7 +419,6 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
             return Ok(EvaluationResult::Immediate(s,mvs,gs.zh.clone()))
         }
 
-        let start_alpha = gs.alpha;
         let mut alpha = gs.alpha;
         let beta = gs.beta;
         let mut scoreval = Score::NEGINFINITE;
@@ -717,68 +427,15 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
         let mut picker = RandomPicker::new(Prng::new(gs.rng.gen()));
 
         let count = if Rule::in_check(gs.teban,&gs.state) {
-            2
+            1
         } else {
-            3
+            2
         };
 
         for i in 0..count {
-            if i == 0 {
-                if let Some(TTPartialEntry {
-                                depth: _,
-                                score: _,
-                                beta: _,
-                                alpha: _,
-                                best_move: m
-                            }) = env.transposition_table.get(&gs.zh).map(|tte| tte.deref().clone()) {
-                    if let Some(m) = m {
-                        if self.is_obtained_ou(m)? {
-                            let mut mvs = VecDeque::new();
-
-                            mvs.push_front(m);
-                            prev_move.map(|m| mvs.push_front(m));
-
-                            return Ok(EvaluationResult::Immediate(Score::INFINITE, mvs, gs.zh.clone()));
-                        }
-
-                        match self.search_child_node(env, gs, m, alpha, event_dispatcher, evalutor)? {
-                            EvaluationResult::Immediate(s, mvs, zh) => {
-                                self.update_tt(env, &zh, gs.depth, s, -alpha, -beta);
-
-                                let s = -s;
-
-                                if s > scoreval {
-                                    scoreval = s;
-
-                                    best_moves = mvs;
-                                    prev_move.map(|m| best_moves.push_front(m));
-
-                                    if gs.current_depth == 0 && s > gs.best_score {
-                                        self.send_info(env, gs.base_depth, gs.current_depth, &best_moves, &scoreval)?;
-                                    }
-
-                                    self.update_best_move(env, &gs.zh, gs.depth, scoreval, beta, start_alpha, Some(m));
-
-                                    if scoreval >= beta {
-                                        return Ok(EvaluationResult::Immediate(scoreval, best_moves, gs.zh.clone()));
-                                    }
-                                }
-
-                                if alpha < s {
-                                    alpha = s;
-                                }
-                            },
-                            EvaluationResult::Timeout => {
-                                return Ok(EvaluationResult::Timeout);
-                            }
-                        }
-                    }
-                }
-
-                continue;
-            } else if i == 1 && Rule::in_check(gs.teban,&gs.state) {
+            if i == 0 && Rule::in_check(gs.teban,&gs.state) {
                 Rule::generate_moves::<Evasions>(gs.teban, &gs.state, &gs.mc, &mut picker)?;
-            } else if i == 1 {
+            } else if i == 0 {
                 Rule::generate_moves::<CaptureOrPawnPromotions>(gs.teban, &gs.state, &gs.mc, &mut picker)?;
             } else {
                 Rule::generate_moves::<QuietsWithoutPawnPromotions>(gs.teban, &gs.state, &gs.mc, &mut picker)?;
@@ -796,23 +453,19 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
 
                 match self.search_child_node(env,gs,m,alpha,event_dispatcher,evalutor)? {
                     EvaluationResult::Immediate(s, mvs, zh) => {
-                        self.update_tt(env, &zh, gs.depth, s, -alpha, -beta);
-
                         let s = -s;
 
                         if s > scoreval {
                             scoreval = s;
 
                             best_moves = mvs;
-                            prev_move.map(|m| best_moves.push_front(m));
-
-                            self.update_best_move(env, &gs.zh, gs.depth, scoreval, beta, start_alpha, Some(m));
 
                             if gs.current_depth == 0 && s > gs.best_score {
                                 self.send_info(env, gs.base_depth, gs.current_depth, &best_moves, &scoreval)?;
                             }
 
                             if scoreval >= beta {
+                                prev_move.map(|m| best_moves.push_front(m));
                                 return Ok(EvaluationResult::Immediate(scoreval, best_moves, gs.zh.clone()));
                             }
                         }
@@ -821,12 +474,18 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
                             alpha = s;
                         }
                     },
+                    EvaluationResult::Timeout if gs.current_depth == 0 => {
+                        prev_move.map(|m| best_moves.push_front(m));
+                        return Ok(EvaluationResult::Immediate(scoreval, best_moves, gs.zh.clone()));
+                    },
                     EvaluationResult::Timeout => {
                         return Ok(EvaluationResult::Timeout);
                     }
                 }
             }
         }
+
+        prev_move.map(|m| best_moves.push_front(m));
 
         Ok(EvaluationResult::Immediate(scoreval, best_moves, gs.zh.clone()))
     }
