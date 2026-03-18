@@ -2,7 +2,7 @@ use std::{error, fmt};
 use std::sync::mpsc::RecvError;
 use nncombinator::error::{DeviceError, EvaluateError, LayerInstantiationError, ModelLoadError, TrainingError};
 use rayon::ThreadPoolBuildError;
-use usiagent::error::{EventDispatchError, InfoSendError, LimitSizeError, PlayerError, UsiProtocolError};
+use usiagent::error::{EventDispatchError, InfoSendError, InvalidInputError, LimitSizeError, PlayerError, UsiProtocolError};
 use usiagent::event::{EventQueue, UserEvent, UserEventKind};
 
 #[derive(Debug)]
@@ -21,6 +21,7 @@ pub enum ApplicationError {
     TrainingError(TrainingError),
     DeviceError(DeviceError),
     LayerInstantiationError(LayerInstantiationError),
+    InvalidInputError(InvalidInputError)
 }
 impl fmt::Display for ApplicationError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -39,6 +40,7 @@ impl fmt::Display for ApplicationError {
             ApplicationError::TrainingError(ref e) => write!(f,"{}",e),
             ApplicationError::DeviceError(ref e) => write!(f,"{}",e),
             ApplicationError::LayerInstantiationError(ref e) => write!(f,"{}",e),
+            ApplicationError::InvalidInputError(ref e) => write!(f,"{}",e),
         }
     }
 }
@@ -59,6 +61,7 @@ impl error::Error for ApplicationError {
             ApplicationError::TrainingError(_) => "An error occurred while training the model.",
             ApplicationError::DeviceError(_) => "An error occurred during device initialization.",
             ApplicationError::LayerInstantiationError(_) => "An unexpected error occurred during layer instantiation.",
+            ApplicationError::InvalidInputError(_) => "Invalid input.",
         }
     }
 
@@ -78,6 +81,7 @@ impl error::Error for ApplicationError {
             ApplicationError::TrainingError(ref e) => Some(e),
             ApplicationError::DeviceError(ref e) => Some(e),
             ApplicationError::LayerInstantiationError(ref e) => Some(e),
+            ApplicationError::InvalidInputError(ref e) => Some(e),
         }
     }
 }
@@ -135,5 +139,10 @@ impl From<DeviceError> for ApplicationError {
 impl From<LayerInstantiationError> for ApplicationError {
     fn from(err: LayerInstantiationError) -> ApplicationError {
         ApplicationError::LayerInstantiationError(err)
+    }
+}
+impl From<InvalidInputError> for ApplicationError {
+    fn from(err: InvalidInputError) -> ApplicationError {
+        ApplicationError::InvalidInputError(err)
     }
 }

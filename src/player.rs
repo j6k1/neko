@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
@@ -15,12 +15,12 @@ use usiagent::OnErrorHandler;
 use usiagent::output::USIOutputWriter;
 use usiagent::player::{InfoSender, OnKeepAlive, PeriodicallyInfo, USIPlayer};
 use usiagent::rule::{AppliedMove, Kyokumen, State};
-use usiagent::shogi::{Banmen, Mochigoma, MochigomaCollections, Move, Teban};
+use usiagent::shogi::{Banmen, KomaKind, Mochigoma, MochigomaCollections, Move, Teban};
 use crate::error::ApplicationError;
 use crate::evalutor::Evalutor;
 use crate::features::HalfKP;
-use crate::search::{BASE_DEPTH, Environment, EvaluationResult, FACTOR_FOR_NUMBER_OF_NODES_PER_THREAD, GameState, MAX_DEPTH, MAX_THREADS, NODES_PER_LEAF_NODE, Root, Score, Search, TURN_LIMIT};
-use crate::transposition_table::{TT, ZobristHash};
+use crate::search::{BASE_DEPTH, Environment, EvaluationResult, FACTOR_FOR_NUMBER_OF_NODES_PER_THREAD, GameState, MAX_DEPTH, MAX_THREADS, NODES_PER_LEAF_NODE, Root, Search, TURN_LIMIT};
+use crate::transposition_table::{TT, ZobristHash, Score};
 use crate::nn::FEATURES_NUM;
 
 pub trait FromOption {
@@ -319,6 +319,9 @@ impl<M> USIPlayer<ApplicationError> for Neko<M>
                     beta: Score::INFINITE,
                     best_score: Score::NEGINFINITE,
                     m:None,
+                    prev_kind: KomaKind::Blank,
+                    move_history: &mut Vec::new(),
+                    pv: &mut VecDeque::new(),
                     mc: &Arc::new(mc.clone()),
                     zh:zh,
                     depth:base_depth,

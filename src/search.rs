@@ -16,15 +16,16 @@ use usiagent::event::{EventDispatcher, MapEventKind, UserEvent, UserEventDispatc
 use usiagent::hash::KyokumenHash;
 use usiagent::logger::Logger;
 use usiagent::math::Prng;
+use usiagent::move_orderer::{MoveOrderer, UnusedQuietSee};
 use usiagent::movepick::{MovePicker, RandomPicker};
 use usiagent::OnErrorHandler;
 use usiagent::player::InfoSender;
-use usiagent::rule::{CaptureOrPawnPromotions, Evasions, LegalMove, QuietsWithoutPawnPromotions, Rule, State};
-use usiagent::shogi::{MochigomaCollections, MochigomaKind, ObtainKind, Teban};
+use usiagent::rule::{CaptureOrPawnPromotions, Evasions, LegalMove, QuietsWithoutPawnPromotions, Rule, SquareToPoint, State};
+use usiagent::shogi::{KomaKind, MochigomaCollections, MochigomaKind, ObtainKind, Teban};
 use crate::error::ApplicationError;
 use crate::evalutor::Evalutor;
 use crate::features::HalfKP;
-use crate::transposition_table::{TT, TTPartialEntry, ZobristHash};
+use crate::transposition_table::{TT, TTPartialEntry, ZobristHash, Score, Bound};
 use crate::nn::FEATURES_NUM;
 
 pub const TURN_LIMIT:u32 = 10000;
@@ -34,50 +35,6 @@ pub const MAX_THREADS:u32 = 8;
 pub const FACTOR_FOR_NUMBER_OF_NODES_PER_THREAD:u8 = 14;
 pub const NODES_PER_LEAF_NODE:u16 = 5;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Score {
-    NEGINFINITE,
-    Value(i32),
-    INFINITE,
-}
-impl Neg for Score {
-    type Output = Score;
-
-    fn neg(self) -> Score {
-        match self {
-            Score::Value(v) => Score::Value(-v),
-            Score::INFINITE => Score::NEGINFINITE,
-            Score::NEGINFINITE => Score::INFINITE,
-        }
-    }
-}
-impl Add<i32> for Score {
-    type Output = Self;
-
-    fn add(self, other:i32) -> Self::Output {
-        match self {
-            Score::Value(v) => Score::Value(v + other),
-            Score::INFINITE => Score::INFINITE,
-            Score::NEGINFINITE => Score::NEGINFINITE,
-        }
-    }
-}
-impl Sub<i32> for Score {
-    type Output = Self;
-
-    fn sub(self, other:i32) -> Self::Output {
-        match self {
-            Score::Value(v) => Score::Value(v - other),
-            Score::INFINITE => Score::INFINITE,
-            Score::NEGINFINITE => Score::NEGINFINITE,
-        }
-    }
-}
-impl Default for Score {
-    fn default() -> Self {
-        Score::NEGINFINITE
-    }
-}
 pub struct Environment<L,S> where L: Logger, S: InfoSender {
     pub event_queue:Arc<Mutex<UserEventQueue>>,
     pub info_sender:S,
@@ -94,6 +51,7 @@ pub struct Environment<L,S> where L: Logger, S: InfoSender {
     pub stop:Arc<AtomicBool>,
     pub quited:Arc<AtomicBool>,
     pub transposition_table:Arc<TT<u64,Score,{1<<20},4>>,
+    pub move_orderer:MoveOrderer<UnusedQuietSee>,
     pub nodes:Arc<AtomicU64>
 }
 impl<L,S> Clone for Environment<L,S> where L: Logger, S: InfoSender {
@@ -114,6 +72,7 @@ impl<L,S> Clone for Environment<L,S> where L: Logger, S: InfoSender {
             stop:Arc::clone(&self.stop),
             quited:Arc::clone(&self.quited),
             transposition_table:self.transposition_table.clone(),
+            move_orderer:self.move_orderer.clone(),
             nodes:Arc::clone(&self.nodes),
         }
     }
@@ -162,6 +121,7 @@ impl<L,S> Environment<L,S> where L: Logger, S: InfoSender {
             stop:stop,
             quited:quited,
             transposition_table:Arc::clone(transposition_table),
+            move_orderer:MoveOrderer::new(base_depth as usize),
             nodes:Arc::new(AtomicU64::new(0))
         }
     }
@@ -174,6 +134,9 @@ pub struct GameState<'a> {
     pub beta:Score,
     pub best_score:Score,
     pub m:Option<LegalMove>,
+    pub prev_kind:KomaKind,
+    pub move_history:&'a mut Vec<Option<(u8,u8)>>,
+    pub pv:&'a VecDeque<LegalMove>,
     pub mc:&'a Arc<MochigomaCollections>,
     pub zh:ZobristHash<u64>,
     pub depth:u32,
@@ -305,7 +268,43 @@ impl<L,S,M> Search<L,S,M> for Root<L,S,M>
             &env.on_error_handler, &env.stop, &env.quited
         );
 
-        search.search(env,gs,&mut event_dispatcher, evalutor)
+        let mut r = EvaluationResult::Immediate(Score::NEGINFINITE,VecDeque::new(),gs.zh.clone());
+
+        let mut pv = VecDeque::new();
+        let mut best_score = Score::NEGINFINITE;
+
+        for depth in 1..=gs.base_depth {
+           let mut gs = GameState {
+                teban: gs.teban,
+                state: gs.state,
+                rng: gs.rng,
+                alpha: gs.alpha,
+                beta: gs.beta,
+                best_score: best_score,
+                m: None,
+                prev_kind: KomaKind::Blank,
+                move_history: gs.move_history,
+                pv: &pv,
+                mc: gs.mc,
+                zh: gs.zh.clone(),
+                depth: depth,
+                current_depth: gs.current_depth,
+                base_depth: gs.base_depth,
+                max_depth: gs.max_depth
+            };
+
+            r = search.search(env,&mut gs,&mut event_dispatcher, evalutor)?;
+
+            match r {
+                EvaluationResult::Immediate(s,ref mvs,_) => {
+                    pv = mvs.clone();
+                    best_score = -s;
+                },
+                _ => {}
+            }
+        }
+
+        Ok(r)
     }
 }
 pub struct Recursive<L,S,M>
@@ -337,7 +336,8 @@ impl<L,S,M> Recursive<L,S,M>
     }
 
     pub fn search_child_node<'a, 'b>(&self, env: &mut Environment<L, S>, gs: &mut GameState<'a>,
-                                     m:LegalMove,alpha:Score,
+                                     m:LegalMove,pv:&VecDeque<LegalMove>,
+                                     alpha:Score,
                                      event_dispatcher: &mut UserEventDispatcher<'b, Recursive<L,S,M>, ApplicationError, L>,
                                      evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult, ApplicationError> {
         let o = match m {
@@ -347,15 +347,28 @@ impl<L,S,M> Recursive<L,S,M>
 
         let depth = gs.depth;
 
+        let piece_index = env.move_orderer.calc_piece_index(gs.teban,gs.state,m)?;
+
         let zh = gs.zh.updated(&env.hasher, gs.teban, gs.state.get_banmen(), gs.mc, m.to_applied_move(), &o);
 
         let next = Rule::apply_move_none_check(&gs.state, gs.teban, gs.mc, m.to_applied_move());
 
         match next {
             (state, mc, _) => {
+                let prev_kind = match m {
+                    LegalMove::To(mv) => {
+                        let (x,y) = mv.src().square_to_point();
+
+                        gs.state.get_banmen().0[y as usize][x as usize]
+                    },
+                    _ => KomaKind::Blank
+                };
+
                 let state = Arc::new(state);
 
                 let mc = Arc::new(mc);
+
+                gs.move_history.push(Some((piece_index as u8,m.dst() as u8)));
 
                 let mut gs = GameState {
                     teban: gs.teban.opposite(),
@@ -365,6 +378,9 @@ impl<L,S,M> Recursive<L,S,M>
                     beta: -alpha,
                     best_score: gs.best_score,
                     m: Some(m),
+                    prev_kind: prev_kind,
+                    move_history: gs.move_history,
+                    pv: pv,
                     mc: &mc,
                     zh: zh.clone(),
                     depth: depth - 1,
@@ -375,7 +391,11 @@ impl<L,S,M> Recursive<L,S,M>
 
                 let strategy = Recursive::new();
 
-                strategy.search(env, &mut gs, event_dispatcher, evalutor)
+                let r = strategy.search(env, &mut gs, event_dispatcher, evalutor);
+
+                gs.move_history.pop();
+
+                r
             }
         }
     }
@@ -386,7 +406,7 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
           M: ForwardAll<Input=HalfKP<FEATURES_NUM>, Output=Arr<f32, 1>> +
              PreTrain<f32> + Send + Sync + 'static,
           <M as PreTrain<f32>>::OutStack: Send + Sync + 'static {
-    fn search<'a, 'b>(&self, env: &mut Environment<L, S>, gs: &mut GameState<'a>,
+    fn search<'a,'b>(&self, env: &mut Environment<L, S>, gs: &mut GameState<'a>,
                       event_dispatcher: &mut UserEventDispatcher<'b, Recursive<L,S,M>, ApplicationError, L>,
                       evalutor: &Arc<Evalutor<M>>) -> Result<EvaluationResult, ApplicationError> {
         env.nodes.fetch_add(1,Ordering::Release);
@@ -409,6 +429,30 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
             }
         }
 
+        if let Some(prev_move) = gs.m.clone() {
+            let r = env.transposition_table.get(&gs.zh).map(|tte| tte.deref().clone());
+
+            if let Some(TTPartialEntry {
+                            depth: d,
+                            score: s,
+                            beta: _,
+                            alpha: _,
+                            bound,
+                            best_move: _
+                        }) = r {
+
+                if (bound == Bound::Exact && d as u32 >= gs.depth) ||
+                    (bound == Bound::LowerBound && d as u32 >= gs.depth && s >= gs.beta) ||
+                    (bound == Bound::UpperBound && d as u32 >= gs.depth && s <= gs.alpha) {
+                    let mut mvs = VecDeque::new();
+
+                    mvs.push_front(prev_move);
+
+                    return Ok(EvaluationResult::Immediate(s,mvs,gs.zh.clone()));
+                }
+            }
+        }
+
         if gs.depth == 0 {
             let s = Score::Value(evalutor.evalute(gs.teban,gs.state,gs.mc)?);
 
@@ -419,6 +463,8 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
             return Ok(EvaluationResult::Immediate(s,mvs,gs.zh.clone()))
         }
 
+        let start_alpha = gs.alpha;
+        let mut quiet_alpha = gs.alpha;
         let mut alpha = gs.alpha;
         let beta = gs.beta;
         let mut scoreval = Score::NEGINFINITE;
@@ -432,6 +478,29 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
             2
         };
 
+        let tt_move = if let Some(TTPartialEntry {
+                                      depth: d,
+                                      score: _,
+                                      beta: _,
+                                      alpha: _,
+                                      bound: _,
+                                      best_move: m
+                                  }) = env.transposition_table.get(&gs.zh).map(|tte| tte.deref().clone()) {
+            m
+        } else {
+            None
+        };
+
+        let pv_move = if gs.pv.len() > gs.current_depth as usize {
+            Some(gs.pv[gs.current_depth as usize])
+        } else {
+            None
+        };
+
+        let pv_non = VecDeque::new();
+
+        let mut quiet_moves = Vec::with_capacity(593);
+
         for i in 0..count {
             if i == 0 && Rule::in_check(gs.teban,&gs.state) {
                 Rule::generate_moves::<Evasions>(gs.teban, &gs.state, &gs.mc, &mut picker)?;
@@ -441,8 +510,15 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
                 Rule::generate_moves::<QuietsWithoutPawnPromotions>(gs.teban, &gs.state, &gs.mc, &mut picker)?;
             }
 
-            for m in &mut picker {
+            for (m,_) in env.move_orderer.ordering(
+                &mut picker, gs.current_depth, gs.teban, &gs.state, gs.m, tt_move,pv_move,gs.prev_kind,gs.move_history)? {
+                if m.obtained().is_none() {
+                    quiet_moves.push(m);
+                }
+
                 if self.is_obtained_ou(m)? {
+                    env.transposition_table.update(&gs.zh,gs.depth as i8,scoreval,beta,alpha,Bound::Exact,Some(m));
+
                     let mut mvs = VecDeque::new();
 
                     mvs.push_front(m);
@@ -451,7 +527,13 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
                     return Ok(EvaluationResult::Immediate(Score::INFINITE,mvs,gs.zh.clone()));
                 }
 
-                match self.search_child_node(env,gs,m,alpha,event_dispatcher,evalutor)? {
+                let pv = if pv_move.map(|pm| pm == m).unwrap_or(false) {
+                    gs.pv
+                } else {
+                    &pv_non
+                };
+
+                match self.search_child_node(env,gs,m,pv,alpha,event_dispatcher,evalutor)? {
                     EvaluationResult::Immediate(s, mvs, zh) => {
                         let s = -s;
 
@@ -465,9 +547,43 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
                             }
 
                             if scoreval >= beta {
+                                if Score::INFINITE == scoreval {
+                                    env.transposition_table.update(&gs.zh,gs.depth as i8,scoreval,beta,alpha,Bound::Exact,Some(m));
+                                } else {
+                                    env.transposition_table.update(&gs.zh,gs.depth as i8,scoreval,beta,alpha,Bound::LowerBound,Some(m));
+                                }
+
+                                match m {
+                                    LegalMove::To(mv) if mv.obtained().is_none() => {
+                                        if !mv.is_nari() {
+                                            env.move_orderer.update_killer(gs.current_depth, m)?;
+
+                                            let _ = prev_move.map(|prev_move| {
+                                                env.move_orderer.update_counter_move(m, gs.teban, prev_move, gs.prev_kind)
+                                            }).unwrap_or(Ok(()))?;
+                                        }
+
+                                        env.move_orderer.update_improve_history(gs.teban,&gs.state,m,gs.depth,gs.move_history)?;
+                                    },
+                                    LegalMove::Put(_) => {
+                                        env.move_orderer.update_killer(gs.current_depth, m)?;
+
+                                        let _ = prev_move.map(|prev_move| {
+                                            env.move_orderer.update_counter_move(m,gs.teban,prev_move,gs.prev_kind)
+                                        }).unwrap_or(Ok(()))?;
+
+                                        env.move_orderer.update_improve_history(gs.teban,&gs.state,m,gs.depth,gs.move_history)?;
+                                    },
+                                    _ => ()
+                                };
+
                                 prev_move.map(|m| best_moves.push_front(m));
                                 return Ok(EvaluationResult::Immediate(scoreval, best_moves, gs.zh.clone()));
                             }
+                        }
+
+                        if m.obtained().is_none() && quiet_alpha < s {
+                            quiet_alpha = s;
                         }
 
                         if alpha < s {
@@ -483,6 +599,16 @@ impl<L,S,M> Search<L,S,M> for Recursive<L,S,M>
                     }
                 }
             }
+        }
+
+        if quiet_alpha == start_alpha {
+            for m in quiet_moves {
+                env.move_orderer.update_degrade_history(gs.teban,&gs.state,m,gs.depth)?;
+            }
+        }
+
+        if scoreval <= start_alpha {
+            env.transposition_table.update(&gs.zh, gs.depth as i8, scoreval, beta, alpha, Bound::UpperBound, None);
         }
 
         prev_move.map(|m| best_moves.push_front(m));
